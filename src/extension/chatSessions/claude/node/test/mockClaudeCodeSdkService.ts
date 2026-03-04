@@ -15,6 +15,8 @@ export class MockClaudeCodeSdkService implements IClaudeCodeSdkService {
 	public setModelCallCount = 0;
 	public lastSetModel: string | undefined;
 	public lastQueryOptions: Options | undefined;
+	/** All options from every query() call, in order. */
+	public readonly allQueryOptions: Options[] = [];
 	public readonly receivedMessages: SDKUserMessage[] = [];
 
 	public async query(options: {
@@ -23,11 +25,12 @@ export class MockClaudeCodeSdkService implements IClaudeCodeSdkService {
 	}): Promise<Query> {
 		this.queryCallCount++;
 		this.lastQueryOptions = options.options;
-		return this.createMockQuery(options.prompt);
+		this.allQueryOptions.push(options.options);
+		return this.createMockQuery(options.prompt, options.options.abortController);
 	}
 
-	private createMockQuery(prompt: AsyncIterable<SDKUserMessage>): Query {
-		const generator = this.createMockGenerator(prompt);
+	private createMockQuery(prompt: AsyncIterable<SDKUserMessage>, abortController?: AbortController): Query {
+		const generator = this.createMockGenerator(prompt, abortController);
 		return {
 			[Symbol.asyncIterator]: () => generator,
 			setModel: async (modelId: string) => {
@@ -35,13 +38,17 @@ export class MockClaudeCodeSdkService implements IClaudeCodeSdkService {
 				this.lastSetModel = modelId;
 			},
 			setPermissionMode: async (_mode: string) => { /* no-op for mock */ },
-			abort: () => { /* no-op for mock */ },
+			abort: () => { abortController?.abort(); },
 		} as unknown as Query;
 	}
 
-	private async* createMockGenerator(prompt: AsyncIterable<SDKUserMessage>): AsyncGenerator<SDKAssistantMessage | SDKResultMessage, void, unknown> {
-		// For every user message yielded, emit an assistant text and then a result
+	private async* createMockGenerator(prompt: AsyncIterable<SDKUserMessage>, abortController?: AbortController): AsyncGenerator<SDKAssistantMessage | SDKResultMessage, void, unknown> {
+		// For every user message yielded, emit an assistant text and then a result.
+		// Stop early if the abort signal fires (simulates SDK abort on yield).
 		for await (const msg of prompt) {
+			if (abortController?.signal.aborted) {
+				return;
+			}
 			this.receivedMessages.push(msg);
 			yield {
 				type: 'assistant',
@@ -53,6 +60,9 @@ export class MockClaudeCodeSdkService implements IClaudeCodeSdkService {
 					]
 				}
 			} as SDKAssistantMessage;
+			if (abortController?.signal.aborted) {
+				return;
+			}
 			yield {
 				type: 'result',
 				subtype: 'error_max_turns',

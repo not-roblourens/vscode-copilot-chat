@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { HookCallbackMatcher, HookEvent, HookInput, HookJSONOutput, McpServerConfig, Options, PermissionMode, PreToolUseHookInput, Query, SDKAssistantMessage, SDKResultMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { HookCallbackMatcher, HookEvent, HookInput, HookJSONOutput, McpServerConfig, Options, PermissionMode, PreToolUseHookInput, Query, SDKAssistantMessage, SDKResultMessage, SDKUserMessage, SDKUserMessageReplay } from '@anthropic-ai/claude-agent-sdk';
 import { TodoWriteInput } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 import Anthropic from '@anthropic-ai/sdk';
 import * as l10n from '@vscode/l10n';
@@ -668,6 +668,11 @@ export class ClaudeCodeSession extends Disposable {
 					}
 					this.handleAssistantMessage(message, this._currentRequest.stream, unprocessedToolCalls);
 				} else if (message.type === 'user') {
+					// Skip replayed messages from session history — they have already been
+					// displayed during the original request and must not be shown again.
+					if ((message as SDKUserMessageReplay).isReplay) {
+						continue;
+					}
 					this.handleUserMessage(message, this._currentRequest.stream, unprocessedToolCalls, this._currentRequest.toolInvocationToken, this._currentRequest.token);
 				} else if (message.type === 'system' && message.subtype === 'compact_boundary') {
 					this._currentRequest.stream.markdown('*Conversation compacted*');
@@ -760,6 +765,12 @@ export class ClaudeCodeSession extends Disposable {
 
 		this.logService.trace('[ClaudeCodeSession] Yield requested - interrupting session to allow user interruption');
 		this._yieldInProgress = true;
+
+		// Ensure the session is marked as resumed so that _doStartSession uses
+		// `resume: sessionId` (loading history from disk) rather than
+		// `sessionId: sessionId` (starting a fresh session) when restarting
+		// after yield. This prevents Opus from losing prior context.
+		this._isResumed = true;
 
 		// Complete the current request gracefully
 		if (this._promptQueue.length > 0) {

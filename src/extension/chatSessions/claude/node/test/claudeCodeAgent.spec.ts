@@ -401,6 +401,63 @@ describe('ClaudeCodeSession', () => {
 		expect(mockService.lastQueryOptions?.resume).toBe('existing-session');
 		expect(mockService.lastQueryOptions?.sessionId).toBeUndefined();
 	});
+
+	it('uses resume (not sessionId) when restarting after yield from a new session', async () => {
+		// Regression test for #294980: steering a new session should restart with `resume`
+		// so Opus has access to all prior tool calls and responses.
+		//
+		// Flow:
+		// 1. Session starts as new (isNewSession=true → _isResumed=false)
+		// 2. Request 1 starts processing; mock emits an assistant message (setting _isResumed=true via session_id)
+		// 3. Request 2 (steering) is queued before yield fires
+		// 4. yield fires → session restarts
+		// 5. Second SDK query MUST use `resume` (not `sessionId`) to preserve history
+		const serverConfig = { port: 8080, nonce: 'test-nonce' };
+		const mockServer = createMockLangModelServer();
+		const mockService = instantiationService.invokeFunction(accessor => accessor.get(IClaudeCodeSdkService)) as MockClaudeCodeSdkService;
+
+		commitTestState(sessionStateService, 'yield-session');
+
+		// isNewSession = true → _isResumed starts as false
+		const session = store.add(instantiationService.createInstance(ClaudeCodeSession, serverConfig, mockServer, 'yield-session', TEST_MODEL_ID, TEST_PERMISSION_MODE, true));
+
+		// Use a deferred to control when yield fires.
+		// yieldRequested returns true only after request 2 has been queued.
+		let shouldYield = false;
+
+		// Start request 1. yieldRequested is checked per-message.
+		const originalStream = new MockChatResponseStream();
+		const originalDone = session.invoke(
+			createMockChatRequest(),
+			toPromptBlocks('Original request'),
+			{} as vscode.ChatParticipantToolToken,
+			originalStream,
+			CancellationToken.None,
+			() => shouldYield
+		);
+
+		// Queue the steering message. This happens before the mock processes request 1's
+		// result message, because the mock generator pauses waiting for the next user message
+		// after yielding result (waiting on _getNextRequest / _pendingPrompt).
+		shouldYield = true;
+		const steeringStream = new MockChatResponseStream();
+		const steeringDone = session.invoke(
+			createMockChatRequest(),
+			toPromptBlocks('Steering: actually do 6'),
+			{} as vscode.ChatParticipantToolToken,
+			steeringStream,
+			CancellationToken.None
+		);
+
+		// Wait for both requests to finish
+		await Promise.all([originalDone, steeringDone]);
+
+		// The second SDK query (after yield restart) must use `resume`, not `sessionId`,
+		// so the model has access to the conversation history from the first request.
+		expect(mockService.allQueryOptions).toHaveLength(2);
+		expect(mockService.allQueryOptions[1].resume).toBe('yield-session');
+		expect(mockService.allQueryOptions[1].sessionId).toBeUndefined();
+	});
 });
 
 describe('ClaudeAgentManager - error handling', () => {
