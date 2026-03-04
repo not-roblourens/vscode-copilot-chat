@@ -7,6 +7,7 @@ import { describe, expect, test } from 'vitest';
 import type * as vscode from 'vscode';
 import { IChatHookService, type IPreToolUseHookResult } from '../../../../../platform/chat/common/chatHookService';
 import { IEndpointProvider } from '../../../../../platform/endpoint/common/endpointProvider';
+import { HookAbortError } from '../../../../intents/node/hookResultProcessor';
 import { DeferredPromise } from '../../../../../util/vs/base/common/async';
 import { CancellationToken } from '../../../../../util/vs/base/common/cancellation';
 import { Event } from '../../../../../util/vs/base/common/event';
@@ -217,6 +218,29 @@ class ParallelAwareToolsService implements IToolsService {
 	}
 }
 
+class AbortingChatHookService implements IChatHookService {
+	declare readonly _serviceBrand: undefined;
+
+	constructor(
+		private readonly hookType: string,
+		private readonly stopReason: string,
+	) { }
+
+	logConfiguredHooks(): void { }
+
+	async executeHook(): Promise<never[]> {
+		return [];
+	}
+
+	async executePreToolUseHook(): Promise<never> {
+		throw new HookAbortError(this.hookType, this.stopReason);
+	}
+
+	async executePostToolUseHook(): Promise<undefined> {
+		return undefined;
+	}
+}
+
 describe('ChatToolCalls (toolCalling.tsx)', () => {
 	test('starts multiple sub-agent tool calls in parallel', async () => {
 		const toolName = ToolName.CoreRunSubagent;
@@ -367,6 +391,66 @@ describe('ChatToolCalls (toolCalling.tsx)', () => {
 			.join('\n');
 		expect(contentText).toContain('<PreToolUse-context>');
 		expect(contentText).toContain(hookContext);
+	});
+
+	test('propagates HookAbortError when executePreToolUseHook throws (continue: false should abort loop)', async () => {
+		// Regression test for: PreToolUse 'continue: false' blocks tool but doesn't terminate loop.
+		// When executePreToolUseHook throws HookAbortError (e.g. from continue: false), it must NOT
+		// be swallowed into a tool error string. It must propagate so the caller can terminate the loop.
+		const toolName = 'myTool';
+		const toolArgs = JSON.stringify({ x: 1 });
+		const toolCallId = 'call-abort';
+
+		const toolInfo: vscode.LanguageModelToolInformation = {
+			name: toolName,
+			description: 'test tool',
+			source: undefined,
+			inputSchema: undefined,
+			tags: [],
+		};
+
+		const testingServiceCollection = createExtensionUnitTestingServices();
+		const toolsService = new CapturingToolsService(toolInfo);
+		const hookService = new AbortingChatHookService('PreToolUse', 'stop requested by hook');
+		testingServiceCollection.define(IToolsService, toolsService);
+		testingServiceCollection.define(IChatHookService, hookService);
+
+		const accessor = testingServiceCollection.createTestingAccessor();
+		const instantiationService = accessor.get(IInstantiationService);
+		const endpointProvider = accessor.get(IEndpointProvider);
+		const endpoint = await endpointProvider.getChatEndpoint('copilot-base');
+
+		const round: IToolCallRound = {
+			id: 'round-1',
+			response: 'calling tool',
+			toolInputRetry: 0,
+			toolCalls: [{ name: toolName, arguments: toolArgs, id: toolCallId }],
+		};
+
+		const promptContext: IBuildPromptContext = {
+			query: 'test',
+			history: [],
+			chatVariables: new ChatVariablesCollection(),
+			conversation: { sessionId: 'session-abort' } as unknown as Conversation,
+			request: { hooks: { PreToolUse: [] } } as unknown as vscode.ChatRequest,
+			tools: {
+				toolReferences: [],
+				toolInvocationToken: {} as vscode.ChatParticipantToolToken,
+				availableTools: [toolInfo],
+			},
+		};
+
+		// HookAbortError must propagate — NOT be swallowed into a tool error result
+		await expect(
+			renderPromptElement(instantiationService, endpoint, ChatToolCalls, {
+				promptContext,
+				toolCallRounds: [round],
+				toolCallResults: undefined,
+			})
+		).rejects.toBeInstanceOf(HookAbortError);
+
+		// The tool should NOT have been invoked since the hook aborted before invocation
+		expect(toolsService.lastInvocation).toBeUndefined();
 	});
 
 	test('skips postToolUse hook when preToolUse denies the tool but still appends preToolUse context', async () => {

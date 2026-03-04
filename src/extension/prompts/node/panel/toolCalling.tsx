@@ -27,6 +27,7 @@ import { toErrorMessage } from '../../../../util/common/errorMessage';
 import { ITokenizer } from '../../../../util/common/tokenizer';
 import { CancellationToken } from '../../../../util/vs/base/common/cancellation';
 import { isCancellationError } from '../../../../util/vs/base/common/errors';
+import { isHookAbortError } from '../../../intents/node/hookResultProcessor';
 import { URI, UriComponents } from '../../../../util/vs/base/common/uri';
 import { IInstantiationService, ServicesAccessor } from '../../../../util/vs/platform/instantiation/common/instantiation';
 import { ServiceCollection } from '../../../../util/vs/platform/instantiation/common/serviceCollection';
@@ -528,7 +529,9 @@ function textToolResult(text: string): LanguageModelToolResult {
 }
 
 export function toolCallErrorToResult(err: unknown) {
-	if (isCancellationError(err)) {
+	if (isHookAbortError(err)) {
+		throw err;
+	} else if (isCancellationError(err)) {
 		return { result: textToolResult('The user cancelled the tool call.'), isCancelled: true };
 	} else {
 		const errorMessage = err instanceof Error ? err.message : String(err);
